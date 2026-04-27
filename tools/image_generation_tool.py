@@ -990,6 +990,128 @@ def _handle_image_generate(args, **kw):
     )
 
 
+def _handle_image_edit(args, **kw):
+    """Handle image edit tool - dispatch to plugin provider or return error."""
+    image_path = args.get("image_path", "")
+    prompt = args.get("prompt", "")
+    mask_path = args.get("mask_path")
+    aspect_ratio = args.get("aspect_ratio", DEFAULT_ASPECT_RATIO)
+
+    if not image_path:
+        return tool_error("image_path is required for image editing")
+
+    if not prompt:
+        return tool_error("prompt is required for image editing")
+
+    # Try openai-codex provider
+    try:
+        from agent.image_gen_registry import get_provider
+        provider = get_provider("openai-codex")
+        if provider and hasattr(provider, "edit"):
+            result = provider.edit(
+                prompt=prompt,
+                image_path=image_path,
+                mask_path=mask_path,
+                aspect_ratio=aspect_ratio,
+            )
+            if result.get("success"):
+                return json.dumps(result)
+            if result.get("error"):
+                return tool_error(result["error"])
+    except Exception as exc:
+        logger.debug("Plugin edit failed: %s", exc)
+
+    return tool_error(
+        "Image editing requires the openai-codex provider. "
+        "Run `hermes auth codex` to sign in with ChatGPT Plus."
+    )
+
+
+def _handle_image_variation(args, **kw):
+    """Handle image variation tool - dispatch to plugin provider or return error."""
+    image_path = args.get("image_path", "")
+    prompt = args.get("prompt", "")
+    n = args.get("n", 1)
+
+    if not image_path:
+        return tool_error("image_path is required for image variation")
+
+    # Try openai-codex provider
+    try:
+        from agent.image_gen_registry import get_provider
+        provider = get_provider("openai-codex")
+        if provider and hasattr(provider, "variation"):
+            result = provider.variation(
+                image_path=image_path,
+                prompt=prompt,
+                n=n,
+            )
+            if result.get("success"):
+                return json.dumps(result)
+            if result.get("error"):
+                return tool_error(result["error"])
+    except Exception as exc:
+        logger.debug("Plugin variation failed: %s", exc)
+
+    return tool_error(
+        "Image variation requires the openai-codex provider. "
+        "Run `hermes auth codex` to sign in with ChatGPT Plus."
+    )
+
+
+IMAGE_EDIT_SCHEMA = {
+    "name": "image_edit",
+    "description": "Edit an existing image using AI. Provide an image_path and a prompt describing what changes to make. Supports inpainting when mask_path is provided.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "image_path": {
+                "type": "string",
+                "description": "Path to the image to edit",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "Description of the desired changes",
+            },
+            "mask_path": {
+                "type": "string",
+                "description": "Path to mask image (white areas will be regenerated). If not provided, the entire image is modified.",
+            },
+            "aspect_ratio": {
+                "type": "string",
+                "enum": ["landscape", "square", "portrait"],
+                "description": "Output aspect ratio",
+            },
+        },
+        "required": ["image_path", "prompt"],
+    },
+}
+
+
+IMAGE_VARIATION_SCHEMA = {
+    "name": "image_variation",
+    "description": "Create variations of an existing image",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "image_path": {
+                "type": "string",
+                "description": "Path to the source image",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "Description of the desired variation style (optional)",
+            },
+            "n": {
+                "type": "integer",
+                "description": "Number of variations to generate",
+            },
+        },
+        "required": ["image_path"],
+    },
+}
+
+
 registry.register(
     name="image_generate",
     toolset="image_gen",
@@ -997,6 +1119,30 @@ registry.register(
     handler=_handle_image_generate,
     check_fn=check_image_generation_requirements,
     requires_env=[],
-    is_async=False,   # sync fal_client API to avoid "Event loop is closed" in gateway
+    is_async=False,
     emoji="🎨",
+)
+
+
+registry.register(
+    name="image_edit",
+    toolset="image_gen",
+    schema=IMAGE_EDIT_SCHEMA,
+    handler=_handle_image_edit,
+    check_fn=check_image_generation_requirements,
+    requires_env=[],
+    is_async=False,
+    emoji="🖼️",
+)
+
+
+registry.register(
+    name="image_variation",
+    toolset="image_gen",
+    schema=IMAGE_VARIATION_SCHEMA,
+    handler=_handle_image_variation,
+    check_fn=check_image_generation_requirements,
+    requires_env=[],
+    is_async=False,
+    emoji="🎭",
 )

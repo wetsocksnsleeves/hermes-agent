@@ -19,7 +19,9 @@ Output is saved as PNG under ``$HERMES_HOME/cache/images/``.
 
 from __future__ import annotations
 
+import base64
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.image_gen_provider import (
@@ -183,11 +185,6 @@ def _collect_image_b64(client: Any, *, prompt: str, size: str, quality: str) -> 
             "background": "opaque",
             "partial_images": 1,
         }],
-        tool_choice={
-            "type": "allowed_tools",
-            "mode": "required",
-            "tools": [{"type": "image_generation"}],
-        },
     ) as stream:
         for event in stream:
             event_type = getattr(event, "type", "")
@@ -210,6 +207,55 @@ def _collect_image_b64(client: Any, *, prompt: str, size: str, quality: str) -> 
             result = getattr(item, "result", None)
             if isinstance(result, str) and result:
                 image_b64 = result
+
+    return image_b64
+
+
+def _collect_image_b64_with_input(
+    client: Any,
+    *,
+    input_image_b64: str,
+    prompt: str,
+    size: str = "1024x1024",
+    quality: str = "medium",
+) -> Optional[str]:
+    """Stream image generation call with input image for edit/variation."""
+    image_b64: Optional[str] = None
+
+    with client.responses.stream(
+        model=_CODEX_CHAT_MODEL,
+        store=False,
+        instructions="Use the image_generation tool to create a transformed version of the provided image.",
+        input=[{
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": prompt},
+                {"type": "input_image", "image_url": f"data:image/png;base64,{input_image_b64}"},
+            ],
+        }],
+        tools=[{
+            "type": "image_generation",
+            "model": API_MODEL,
+            "size": size,
+            "quality": quality,
+            "output_format": "png",
+            "background": "opaque",
+            "partial_images": 1,
+        }],
+    ) as stream:
+        for event in stream:
+            event_type = getattr(event, "type", "")
+            if event_type == "response.output_item.done":
+                item = getattr(event, "item", None)
+                if getattr(item, "type", None) == "image_generation_call":
+                    result = getattr(item, "result", None)
+                    if isinstance(result, str) and result:
+                        image_b64 = result
+            elif event_type == "response.image_generation_call.partial_image":
+                partial = getattr(event, "partial_image_b64", None)
+                if isinstance(partial, str) and partial:
+                    image_b64 = partial
 
     return image_b64
 
@@ -365,6 +411,218 @@ class OpenAICodexImageGenProvider(ImageGenProvider):
             aspect_ratio=aspect,
             provider="openai-codex",
             extra={"size": size, "quality": meta["quality"]},
+        )
+
+    def edit(
+        self,
+        prompt: str,
+        image_path: str,
+        mask_path: Optional[str] = None,
+        aspect_ratio: str = DEFAULT_ASPECT_RATIO,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Edit an existing image using Codex."""
+        prompt = (prompt or "").strip()
+        
+        if not prompt:
+            return error_response(
+                error="Prompt is required",
+                error_type="invalid_argument",
+                provider="openai-codex",
+                aspect_ratio=aspect_ratio,
+            )
+        
+        if not image_path:
+            return error_response(
+                error="image_path is required for image editing",
+                error_type="invalid_argument",
+                provider="openai-codex",
+                aspect_ratio=aspect_ratio,
+            )
+        
+        if not _read_codex_access_token():
+            return error_response(
+                error="No Codex/ChatGPT OAuth credentials available",
+                error_type="auth_required",
+                provider="openai-codex",
+            )
+        
+        try:
+            import openai  # noqa: F401
+        except ImportError:
+            return error_response(
+                error="openai Python package not installed",
+                error_type="missing_dependency",
+                provider="openai-codex",
+            )
+        
+        if not Path(image_path).exists():
+            return error_response(
+                error=f"Image file not found: {image_path}",
+                error_type="file_not_found",
+                provider="openai-codex",
+            )
+        
+        # Read the input image
+        try:
+            image_bytes = Path(image_path).read_bytes()
+            image_b64 = base64.b64encode(image_bytes).decode()
+        except Exception as exc:
+            return error_response(
+                error=f"Could not read image: {exc}",
+                error_type="io_error",
+                provider="openai-codex",
+            )
+        
+        aspect = resolve_aspect_ratio(aspect_ratio)
+        size = _SIZES.get(aspect, _SIZES["square"])
+        
+        client = _build_codex_client()
+        if client is None:
+            return error_response(
+                error="Could not initialize Codex client",
+                error_type="auth_required",
+                provider="openai-codex",
+            )
+        
+        try:
+            b64 = _collect_image_b64_with_input(
+                client,
+                input_image_b64=image_b64,
+                prompt=prompt,
+                size=size,
+            )
+        except Exception as exc:
+            logger.debug("Codex image edit failed", exc_info=True)
+            return error_response(
+                error=f"Codex image edit failed: {exc}",
+                error_type="api_error",
+                provider="openai-codex",
+            )
+        
+        if not b64:
+            return error_response(
+                error="Codex edit returned no image",
+                error_type="empty_response",
+                provider="openai-codex",
+            )
+        
+        try:
+            saved_path = save_b64_image(b64, prefix="openai_codex_edit")
+        except Exception as exc:
+            return error_response(
+                error=f"Could not save image: {exc}",
+                error_type="io_error",
+                provider="openai-codex",
+            )
+        
+        return success_response(
+            image=str(saved_path),
+            model="gpt-image-2",
+            prompt=prompt,
+            aspect_ratio=aspect,
+            provider="openai-codex",
+            extra={"size": size},
+        )
+
+    def variation(
+        self,
+        image_path: str,
+        prompt: str = "",
+        n: int = 1,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Create variations of an existing image."""
+        if not image_path:
+            return error_response(
+                error="image_path is required for variation",
+                error_type="invalid_argument",
+                provider="openai-codex",
+            )
+        
+        if not _read_codex_access_token():
+            return error_response(
+                error="No Codex/ChatGPT OAuth credentials available",
+                error_type="auth_required",
+                provider="openai-codex",
+            )
+        
+        try:
+            import openai  # noqa: F401
+        except ImportError:
+            return error_response(
+                error="openai Python package not installed",
+                error_type="missing_dependency",
+                provider="openai-codex",
+            )
+        
+        if not Path(image_path).exists():
+            return error_response(
+                error=f"Image file not found: {image_path}",
+                error_type="file_not_found",
+                provider="openai-codex",
+            )
+        
+        # Read the input image
+        try:
+            image_bytes = Path(image_path).read_bytes()
+            image_b64 = base64.b64encode(image_bytes).decode()
+        except Exception as exc:
+            return error_response(
+                error=f"Could not read image: {exc}",
+                error_type="io_error",
+                provider="openai-codex",
+            )
+        
+        # For variation, just prompt to generate variations
+        edit_prompt = prompt or "Create a variation of this image"
+        
+        client = _build_codex_client()
+        if client is None:
+            return error_response(
+                error="Could not initialize Codex client",
+                error_type="auth_required",
+                provider="openai-codex",
+            )
+        
+        try:
+            b64 = _collect_image_b64_with_input(
+                client,
+                input_image_b64=image_b64,
+                prompt=edit_prompt,
+                size="1024x1024",
+            )
+        except Exception as exc:
+            logger.debug("Codex image variation failed", exc_info=True)
+            return error_response(
+                error=f"Codex image variation failed: {exc}",
+                error_type="api_error",
+                provider="openai-codex",
+            )
+        
+        if not b64:
+            return error_response(
+                error="Codex variation returned no image",
+                error_type="empty_response",
+                provider="openai-codex",
+            )
+        
+        try:
+            saved_path = save_b64_image(b64, prefix="openai_codex_variation")
+        except Exception as exc:
+            return error_response(
+                error=f"Could not save image: {exc}",
+                error_type="io_error",
+                provider="openai-codex",
+            )
+        
+        return success_response(
+            image=str(saved_path),
+            model="gpt-image-2",
+            prompt=edit_prompt,
+            aspect_ratio="square",
+            provider="openai-codex",
+            extra={"size": "1024x1024"},
         )
 
 
